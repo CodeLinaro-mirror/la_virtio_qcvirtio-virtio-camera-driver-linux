@@ -431,7 +431,7 @@ viocam_parse_camera_ctrl(struct viocam_device *vcd,
 	char *name_dup;
 
 	name_len = strnlen(name, sizeof(entry->name) - 1);
-	name_dup = devm_kmemdup(vcd->v4l2_dev.dev, name, name_len, GFP_KERNEL);
+	name_dup = devm_kmemdup(vcd->v4l2_dev.dev, name, name_len + 1, GFP_KERNEL);
 	if (name_dup == NULL)
 		return -ENOMEM;
 
