@@ -11,6 +11,9 @@
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ctrls.h>
+#ifdef CONFIG_MEDIA_CONTROLLER
+#include <media/media-device.h>
+#endif
 
 #define DRIVER_NAME "virtio-camera"
 
@@ -49,10 +52,6 @@ struct viocam_cmd_queue {
 	spinlock_t qlock;
 };
 
-struct viocam_event_queue {
-	struct virtqueue *vq;
-};
-
 struct viocam_v4l2_format {
 	__u32 pixelformat;
 	size_t num_frames;
@@ -79,9 +78,11 @@ struct viocam_fh {
 
 struct viocam_device {
 	struct viocam_cmd_queue cmd_vq;
-	struct viocam_event_queue event_vq;
 
 	struct v4l2_device v4l2_dev;
+#ifdef CONFIG_MEDIA_CONTROLLER
+	struct media_device mdev;
+#endif
 
 	struct viocam_stream stream;
 	char name[32];
@@ -103,20 +104,14 @@ struct viocam_device {
 /* virtio_camera_vq.c */
 
 void viocam_cmd_cb(struct virtqueue *vq);
-void viocam_event_cb(struct virtqueue *vq);
 int virtio_camera_cmd_get_camera_info(struct viocam_device *vcd,
 				      uint32_t *ctrl_info_len,
+				      uint32_t *fmt_info_len,
 				      uint32_t *min_bufs_needed);
-int virtio_camera_cmd_enum_camera_ctrls(struct viocam_device *vcd,
-					uint32_t resp_len);
-int virtio_camera_cmd_stream_create(struct viocam_device *vcd,
-				    uint32_t *fmt_info_len);
-int virtio_camera_cmd_get_stream_formats(
-	struct viocam_device *vcd, uint32_t fmt_info_len,
-	struct v4l2_pix_format_mplane *curr_fmt,
-	struct viocam_v4l2_format **formats, unsigned int *nformats);
-int virtio_camera_cmd_query_control(struct viocam_device *vcd,
-				    uint32_t next_id);
+int virtio_camera_cmd_enum_camera_controls(struct viocam_device *vcd,
+					   uint32_t resp_len);
+int virtio_camera_cmd_enum_stream_formats(struct viocam_device *vcd,
+					  uint32_t fmt_info_len);
 int virtio_camera_cmd_set_control(struct viocam_device *vcd, uint32_t ctrl_id,
 				  uint32_t ctrl_val);
 int virtio_camera_cmd_set_format(struct viocam_device *vcd,
@@ -134,9 +129,7 @@ int virtio_camera_cmd_resource_flush(struct viocam_device *vcd);
 extern const struct v4l2_ioctl_ops viocam_ioctl_ops;
 extern const struct v4l2_file_operations viocam_fops;
 
-int viocam_vb2_queue_init(struct viocam_device *vcd,
-			  struct viocam_stream *stream,
-			  uint32_t min_bufs_needed);
+int viocam_vb2_queue_init(struct viocam_device *vcd, uint32_t min_bufs_needed);
 void viocam_vb2_buf_queue_done(struct viocam_buffer *buf,
 			       enum vb2_buffer_state state);
 
