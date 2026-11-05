@@ -34,38 +34,23 @@ static int viocam_device_init(struct viocam_device *vcd)
 
 	ida_init(&vcd->resource_ida);
 
-	ret = virtio_camera_cmd_get_camera_info(vcd, &ctrl_info_len,
-						&min_bufs_needed);
+	ret = virtio_camera_cmd_get_camera_info(
+		vcd, &ctrl_info_len, &fmt_info_len, &min_bufs_needed);
 	if (ret < 0)
 		return ret;
 
-	ret = virtio_camera_cmd_enum_camera_ctrls(vcd, ctrl_info_len);
+	ret = virtio_camera_cmd_enum_camera_controls(vcd, ctrl_info_len);
 	if (ret < 0)
 		return ret;
 
-	/* Create a stream. The function/command only purpose is to get stream's
-	 * format info size for virtio_camera_cmd_get_stream_formats(). It may
-	 * do more in future. Or not.
-	 *
-	 * STREAM_DESTROY counterpart is left undone since it doesn't
-	 * have much of use without multistreaming support feature
-	 * clearly defined and implemented.
-	 */
-	ret = virtio_camera_cmd_stream_create(vcd, &fmt_info_len);
+	ret = virtio_camera_cmd_enum_stream_formats(vcd, fmt_info_len);
 	if (ret < 0)
-		goto err_stream_create;
+		goto err_enum_formats;
 
-	ret = virtio_camera_cmd_get_stream_formats(vcd, fmt_info_len,
-						   &stream->curr_fmt,
-						   &stream->formats,
-						   &stream->nformats);
-	if (ret < 0)
-		goto err_stream_create;
-
-	ret = viocam_vb2_queue_init(vcd, stream, min_bufs_needed);
+	ret = viocam_vb2_queue_init(vcd, min_bufs_needed);
 	if (ret < 0) {
 		v4l2_err(&vcd->v4l2_dev, "failed to init vb2 queue: %d", ret);
-		goto err_stream_create;
+		goto err_enum_formats;
 	}
 	vd->queue = &stream->vb_q;
 
@@ -88,6 +73,25 @@ static int viocam_device_init(struct viocam_device *vcd)
 
 	strscpy(vd->name, vcd->name, sizeof(vd->name));
 
+#ifdef CONFIG_MEDIA_CONTROLLER
+	vcd->mdev.dev = vcd->v4l2_dev.dev;
+	strscpy(vcd->mdev.model, vcd->name, sizeof(vcd->mdev.model));
+	strscpy(vcd->mdev.driver_name, DRIVER_NAME,
+		sizeof(vcd->mdev.driver_name));
+	snprintf(vcd->mdev.bus_info, sizeof(vcd->mdev.bus_info), "virtio:%s",
+		 dev_name(vcd->mdev.dev));
+	media_device_init(&vcd->mdev);
+	vcd->v4l2_dev.mdev = &vcd->mdev;
+
+	vd->entity.function = MEDIA_ENT_F_IO_V4L;
+	ret = media_entity_pads_init(&vd->entity, 0, NULL);
+	if (ret < 0) {
+		v4l2_err(&vcd->v4l2_dev, "failed to init media entity: %d",
+			 ret);
+		goto err_register;
+	}
+#endif
+
 #if KERNEL_VERSION(5, 7, 0) <= LINUX_VERSION_CODE
 	ret = video_register_device(&stream->video_dev, VFL_TYPE_VIDEO, -1);
 #else
@@ -99,17 +103,34 @@ static int viocam_device_init(struct viocam_device *vcd)
 		goto err_register;
 	}
 
+#ifdef CONFIG_MEDIA_CONTROLLER
+	ret = media_device_register(&vcd->mdev);
+	if (ret) {
+		v4l2_err(&vcd->v4l2_dev, "Failed to register media device: %d",
+			 ret);
+		video_unregister_device(&stream->video_dev);
+		goto err_register;
+	}
+#endif
+
 	return 0;
 
 err_register:
+#ifdef CONFIG_MEDIA_CONTROLLER
+	media_device_cleanup(&vcd->mdev);
+#endif
 	vb2_queue_release(&stream->vb_q);
-err_stream_create:
+err_enum_formats:
 	v4l2_ctrl_handler_free(&vcd->ctrls.hdl);
 	return ret;
 }
 
 static void viocam_device_deinit(struct viocam_device *vcd)
 {
+#ifdef CONFIG_MEDIA_CONTROLLER
+	media_device_unregister(&vcd->mdev);
+#endif
+
 	/* FIXME: replace the sequence below with vb2_video_unregister_device()
 	 * once the call is allowed by Android GKI.
 	 */
@@ -123,6 +144,10 @@ static void viocam_device_deinit(struct viocam_device *vcd)
 
 	put_device(&vcd->stream.video_dev.dev);
 
+#ifdef CONFIG_MEDIA_CONTROLLER
+	media_device_cleanup(&vcd->mdev);
+#endif
+
 	v4l2_ctrl_handler_free(&vcd->ctrls.hdl);
 }
 
@@ -133,15 +158,14 @@ static int viocam_probe(struct virtio_device *vdev)
 	struct device *dev = &vdev->dev;
 	struct device *pdev = dev->parent;
 
-	struct virtqueue *vqs[2];
+	struct virtqueue *vqs[1];
 #if KERNEL_VERSION(6, 11, 0) <= LINUX_VERSION_CODE
 	struct virtqueue_info vqs_info[] = {
 		{ "cmd_vq", viocam_cmd_cb },
-		{ "event_vq", viocam_event_cb },
 	};
 #else
-	static const char *const names[] = { "cmd_vq", "event_vq" };
-	static vq_callback_t *callbacks[] = { viocam_cmd_cb, viocam_event_cb };
+	static const char *const names[] = { "cmd_vq" };
+	static vq_callback_t *callbacks[] = { viocam_cmd_cb };
 #endif
 
 	vcd = devm_kzalloc(dev, sizeof(*vcd), GFP_KERNEL);
@@ -187,9 +211,9 @@ static int viocam_probe(struct virtio_device *vdev)
 		return ret;
 
 #if KERNEL_VERSION(6, 11, 0) <= LINUX_VERSION_CODE
-	ret = virtio_find_vqs(vdev, 2, vqs, vqs_info, NULL);
+	ret = virtio_find_vqs(vdev, 1, vqs, vqs_info, NULL);
 #else
-	ret = virtio_find_vqs(vdev, 2, vqs, callbacks, names, NULL);
+	ret = virtio_find_vqs(vdev, 1, vqs, callbacks, names, NULL);
 #endif
 	if (ret) {
 		v4l2_err(&vcd->v4l2_dev, "failed to find virt queues\n");
@@ -199,7 +223,6 @@ static int viocam_probe(struct virtio_device *vdev)
 	spin_lock_init(&vcd->cmd_vq.qlock);
 
 	vcd->cmd_vq.vq = vqs[0];
-	vcd->event_vq.vq = vqs[1];
 
 	virtio_device_ready(vdev);
 
