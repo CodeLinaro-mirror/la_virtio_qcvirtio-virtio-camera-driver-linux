@@ -118,7 +118,6 @@ static int viocam_queue_msg(struct viocam_device *vcd, struct viocam_msg *msg)
 	ret = virtqueue_add_sgs(vq, sgs, 1, 1, msg, GFP_ATOMIC);
 	if (ret) {
 		spin_unlock_irqrestore(&vcd->cmd_vq.qlock, flags);
-		viocam_msg_release(msg); //virtqueue cb wouldn't do that
 		return ret;
 	}
 	virtqueue_kick(vq);
@@ -137,6 +136,7 @@ static inline int viocam_queue_msg_and_wait(struct viocam_device *vcd,
 
 	ret = viocam_queue_msg(vcd, msg);
 	if (ret) {
+		viocam_msg_release(msg); //virtqueue cb wouldn't do that
 		v4l2_err(&vcd->v4l2_dev, "%s cmd queue err=%d", dbg_name, ret);
 		return ret;
 	}
@@ -151,7 +151,6 @@ static inline int viocam_queue_msg_and_wait(struct viocam_device *vcd,
 	case VIRTIO_CAMERA_RESULT_OK:
 		return 0;
 	case VIRTIO_CAMERA_RESULT_ERR_INVALID_OPERATION:
-	case VIRTIO_CAMERA_RESULT_ERR_INVALID_STREAM_ID:
 	case VIRTIO_CAMERA_RESULT_ERR_INVALID_RESOURCE_ID:
 		return -EINVAL;
 	default:
@@ -314,7 +313,7 @@ build_virtio_camera_sglist(struct virtio_camera_resource_sg_list *sgl,
 
 static int viocam_parse_stream_formats_resp(
 	struct viocam_device *vcd,
-	const struct virtio_camera_get_stream_formats_resp *resp,
+	const struct virtio_camera_enum_stream_formats_resp *resp,
 	struct v4l2_pix_format_mplane *curr_fmt,
 	struct viocam_v4l2_format **formats, unsigned int *nformats)
 {
@@ -335,7 +334,7 @@ static int viocam_parse_stream_formats_resp(
 	if (!fmts)
 		return -ENOMEM;
 
-	offset = sizeof(struct virtio_camera_get_stream_formats_resp);
+	offset = sizeof(struct virtio_camera_enum_stream_formats_resp);
 	for (fmt_idx = 0; fmt_idx < fmt_count; fmt_idx++) {
 		ssize_t fmt_size = 0;
 
@@ -413,12 +412,6 @@ void viocam_cmd_cb(struct virtqueue *vq)
 	spin_unlock_irqrestore(&vcd->cmd_vq.qlock, flags);
 }
 
-void viocam_event_cb(struct virtqueue *vq)
-{
-	(void)vq;
-	// haven't found out what to do with this vqueue yet.
-}
-
 static int
 viocam_parse_camera_ctrl(struct viocam_device *vcd,
 			 const struct virtio_camera_ctrl_entry *entry)
@@ -431,7 +424,8 @@ viocam_parse_camera_ctrl(struct viocam_device *vcd,
 	char *name_dup;
 
 	name_len = strnlen(name, sizeof(entry->name) - 1);
-	name_dup = devm_kmemdup(vcd->v4l2_dev.dev, name, name_len, GFP_KERNEL);
+	name_dup =
+		devm_kmemdup(vcd->v4l2_dev.dev, name, name_len + 1, GFP_KERNEL);
 	if (name_dup == NULL)
 		return -ENOMEM;
 
@@ -464,15 +458,16 @@ err_new_custom:
 	return ret;
 }
 
-int virtio_camera_cmd_enum_camera_ctrls(struct viocam_device *vcd,
-					uint32_t resp_len)
+int virtio_camera_cmd_enum_camera_controls(struct viocam_device *vcd,
+					   uint32_t resp_len)
 {
 	int ret;
 	unsigned int i, nctrl;
 	struct v4l2_ctrl *v4l2_ctrl, *next_v4l2_ctrl;
 
-	VIOCAM_MSG_DEFINE_WRESP(hdl, struct virtio_camera_enum_camera_ctrls,
-				VIRTIO_CAMERA_CMD_ENUM_CAMERA_CTRLS, resp_len);
+	VIOCAM_MSG_DEFINE_WRESP(hdl, struct virtio_camera_enum_camera_controls,
+				VIRTIO_CAMERA_CMD_ENUM_CAMERA_CONTROLS,
+				resp_len);
 
 	ret = VIOCAM_MSG_INIT(hdl, vcd);
 	if (ret)
@@ -521,6 +516,7 @@ queue_msg_err:
 
 int virtio_camera_cmd_get_camera_info(struct viocam_device *vcd,
 				      uint32_t *ctrl_info_len,
+				      uint32_t *fmt_info_len,
 				      uint32_t *min_bufs_needed)
 {
 	VIOCAM_MSG_DEFINE(hdl, struct virtio_camera_get_camera_info,
@@ -537,43 +533,19 @@ int virtio_camera_cmd_get_camera_info(struct viocam_device *vcd,
 
 	*min_bufs_needed = le32_to_cpu(VIOCAM_MSG_RESP(hdl)->min_buf_needed);
 	*ctrl_info_len = le32_to_cpu(VIOCAM_MSG_RESP(hdl)->ctrl_info_len);
+	*fmt_info_len = le32_to_cpu(VIOCAM_MSG_RESP(hdl)->fmt_info_len);
 
 queue_msg_err:
 	viocam_msg_release(VIOCAM_MSG(hdl));
 	return ret;
 }
 
-int virtio_camera_cmd_stream_create(struct viocam_device *vcd,
-				    uint32_t *fmt_info_len)
+int virtio_camera_cmd_enum_stream_formats(struct viocam_device *vcd,
+					  uint32_t fmt_info_len)
 {
-	VIOCAM_MSG_DEFINE(hdl, struct virtio_camera_stream_create,
-			  VIRTIO_CAMERA_CMD_STREAM_CREATE);
-	int ret;
-
-	ret = VIOCAM_MSG_INIT(hdl, vcd);
-	if (ret)
-		return ret;
-
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
-
-	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
-	if (ret)
-		goto queue_msg_err;
-
-	*fmt_info_len = VIOCAM_MSG_RESP(hdl)->fmt_info_len;
-
-queue_msg_err:
-	viocam_msg_release(VIOCAM_MSG(hdl));
-	return ret;
-}
-
-int virtio_camera_cmd_get_stream_formats(
-	struct viocam_device *vcd, uint32_t fmt_info_len,
-	struct v4l2_pix_format_mplane *curr_fmt,
-	struct viocam_v4l2_format **formats, unsigned int *nformats)
-{
-	VIOCAM_MSG_DEFINE_WRESP(hdl, struct virtio_camera_get_stream_formats,
-				VIRTIO_CAMERA_CMD_GET_STREAM_FORMATS,
+	struct viocam_stream *stream = &vcd->stream;
+	VIOCAM_MSG_DEFINE_WRESP(hdl, struct virtio_camera_enum_stream_formats,
+				VIRTIO_CAMERA_CMD_ENUM_STREAM_FORMATS,
 				fmt_info_len);
 	int ret;
 
@@ -581,14 +553,14 @@ int virtio_camera_cmd_get_stream_formats(
 	if (ret)
 		return ret;
 
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
-
 	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
 	if (ret)
 		goto queue_msg_err;
 
 	ret = viocam_parse_stream_formats_resp(vcd, VIOCAM_MSG_RESP(hdl),
-					       curr_fmt, formats, nformats);
+					       &stream->curr_fmt,
+					       &stream->formats,
+					       &stream->nformats);
 
 queue_msg_err:
 	viocam_msg_release(VIOCAM_MSG(hdl));
@@ -628,7 +600,6 @@ int virtio_camera_cmd_resource_create(struct viocam_device *vcd,
 			  build_virtio_camera_sglist(sg_list, &buf->vb.vb2_buf,
 						     i, vcd->has_iommu);
 	}
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
 	VIOCAM_MSG_REQ(hdl)->resource_id = cpu_to_le32(resource_id);
 
 	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
@@ -641,7 +612,6 @@ int virtio_camera_cmd_resource_create(struct viocam_device *vcd,
 	buf->msg.req = (void *)&buf->req;
 	buf->msg.resp = (void *)&buf->resp;
 	buf->req.cmd_type = cpu_to_le32(VIRTIO_CAMERA_CMD_RESOURCE_QUEUE);
-	buf->req.stream_id = 0;
 	buf->req.resource_id = cpu_to_le32(resource_id);
 
 queue_msg_err:
@@ -665,7 +635,6 @@ int virtio_camera_cmd_resource_destroy(struct viocam_device *vcd)
 	if (ret)
 		return ret;
 
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
 	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
 	viocam_msg_release(VIOCAM_MSG(hdl));
 	return ret;
@@ -681,7 +650,6 @@ int virtio_camera_cmd_resource_flush(struct viocam_device *vcd)
 	if (ret)
 		return ret;
 
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
 	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
 	viocam_msg_release(VIOCAM_MSG(hdl));
 	return ret;
@@ -698,7 +666,6 @@ int virtio_camera_cmd_set_control(struct viocam_device *vcd, uint32_t ctrl_id,
 	if (ret)
 		return ret;
 
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
 	VIOCAM_MSG_REQ(hdl)->ctrl_id = cpu_to_le32(ctrl_id);
 	VIOCAM_MSG_REQ(hdl)->value = cpu_to_le32(ctrl_val);
 	ret = viocam_queue_msg_and_wait(vcd, VIOCAM_MSG(hdl), VIOCAM_DBG(hdl));
@@ -716,8 +683,6 @@ int virtio_camera_cmd_set_format(struct viocam_device *vcd,
 	ret = VIOCAM_MSG_INIT(hdl, vcd);
 	if (ret)
 		return ret;
-
-	VIOCAM_MSG_REQ(hdl)->stream_id = 0;
 
 	ret = fmt_v4l2_to_virtio(vcd, &VIOCAM_MSG_REQ(hdl)->fmt, fmt);
 	if (ret)

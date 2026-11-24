@@ -535,10 +535,9 @@ void viocam_vb2_buf_queue_done(struct viocam_buffer *buf,
 	vb2_buffer_done(vb, state);
 }
 
-int viocam_vb2_queue_init(struct viocam_device *vcd,
-			  struct viocam_stream *stream,
-			  uint32_t min_bufs_needed)
+int viocam_vb2_queue_init(struct viocam_device *vcd, uint32_t min_bufs_needed)
 {
+	struct viocam_stream *stream = &vcd->stream;
 	struct vb2_queue *q = &stream->vb_q;
 
 	if (vcd->mplane_api)
