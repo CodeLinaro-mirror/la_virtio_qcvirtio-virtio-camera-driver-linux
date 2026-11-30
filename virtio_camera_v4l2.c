@@ -371,6 +371,70 @@ static int viocam_enum_framesizes(struct file *file, void *fh,
 }
 
 /*
+ * Frame rate handling.
+ *
+ * The virtio-camera protocol does not carry frame rate information yet, so
+ * report a single fixed rate. This is needed by V4L2 clients such as the
+ * AOSP External Camera HAL, which drops every format whose frame interval
+ * list is empty (VIDIOC_ENUM_FRAMEINTERVALS) and then fails to initialize.
+ */
+#define VIOCAM_DEFAULT_FPS 30
+
+static bool viocam_frame_size_supported(const struct viocam_v4l2_format *fmt,
+					u32 width, u32 height)
+{
+	size_t i;
+
+	for (i = 0; i < fmt->num_frames; i++) {
+		const struct v4l2_frmsize_stepwise *frame = &fmt->frames[i];
+
+		if (within_range(frame->min_width, width, frame->max_width) &&
+		    within_range(frame->min_height, height, frame->max_height))
+			return true;
+	}
+
+	return false;
+}
+
+static int viocam_enum_frameintervals(struct file *file, void *fh,
+				      struct v4l2_frmivalenum *f)
+{
+	struct viocam_stream *stream = file2stream(file);
+	struct viocam_v4l2_format *fmt;
+
+	if (f->index != 0)
+		return -EINVAL;
+
+	fmt = find_stream_fmt(stream, f->pixel_format);
+	if (!fmt || !viocam_frame_size_supported(fmt, f->width, f->height))
+		return -EINVAL;
+
+	f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	f->discrete.numerator = 1;
+	f->discrete.denominator = VIOCAM_DEFAULT_FPS;
+	return 0;
+}
+
+static int viocam_g_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
+{
+	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE &&
+	    a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		return -EINVAL;
+
+	memset(&a->parm.capture, 0, sizeof(a->parm.capture));
+	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+	a->parm.capture.timeperframe.numerator = 1;
+	a->parm.capture.timeperframe.denominator = VIOCAM_DEFAULT_FPS;
+	return 0;
+}
+
+static int viocam_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
+{
+	/* Frame rate is fixed: accept the request, report the actual rate. */
+	return viocam_g_parm(file, fh, a);
+}
+
+/*
  * File ops
  */
 
@@ -584,6 +648,9 @@ const struct v4l2_ioctl_ops viocam_ioctl_ops = {
 	.vidioc_s_fmt_vid_cap_mplane = vidioc_s_fmt_vid_cap_mplane,
 	.vidioc_try_fmt_vid_cap_mplane = vidioc_try_fmt_vid_cap_mplane,
 	.vidioc_enum_framesizes = viocam_enum_framesizes,
+	.vidioc_enum_frameintervals = viocam_enum_frameintervals,
+	.vidioc_g_parm = viocam_g_parm,
+	.vidioc_s_parm = viocam_s_parm,
 	.vidioc_log_status = v4l2_ctrl_log_status,
 	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
